@@ -7,7 +7,7 @@ import json
 import os
 import sys
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,15 +23,6 @@ def get_model_metrics():
 
     Returns the evaluation metrics for all 5 trained ML models.
     Data comes from metrics_report.json generated during training.
-
-    Response (200):
-        {
-            "LogisticRegression": { "accuracy": 0.76, "roc_auc": 0.83, ... },
-            "RandomForest":       { "accuracy": 0.80, "roc_auc": 0.88, ... },
-            "XGBoost":            { "accuracy": 0.82, "roc_auc": 0.90, ... },
-            "SVM":                { "accuracy": 0.77, "roc_auc": 0.84, ... },
-            "KNN":                { "accuracy": 0.74, "roc_auc": 0.80, ... }
-        }
     """
     metrics_path = os.path.join(MODEL_DIR, "metrics_report.json")
 
@@ -40,8 +31,11 @@ def get_model_metrics():
             "error": "No model metrics found. Please run: python ml/train.py"
         }), 404
 
-    with open(metrics_path) as f:
-        metrics = json.load(f)
+    try:
+        with open(metrics_path, encoding="utf-8") as f:
+            metrics = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        current_app.logger.exception("Failed to load model metrics report")
+        return jsonify({"error": "Unable to load model metrics."}), 500
 
     return jsonify(metrics), 200
-

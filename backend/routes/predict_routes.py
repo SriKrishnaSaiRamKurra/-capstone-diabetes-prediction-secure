@@ -7,52 +7,33 @@ import json
 import sys
 import os
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, g, request, jsonify
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.predict import predict, validate_input
+from utils.auth import token_required
+from utils.limiter import limiter
 
 predict_bp = Blueprint("predict", __name__)
 
 
 @predict_bp.route("/predict", methods=["POST"])
+@limiter.limit("20 per minute")
+@token_required
 def make_prediction():
     """
     Endpoint: POST /api/predict
 
     Accepts JSON body with 8 health parameters.
     Returns diabetes risk prediction, probability, risk category, and SHAP values.
-
-    Request Body:
-        {
-            "pregnancies": 2,
-            "glucose": 148,
-            "bloodPressure": 72,
-            "skinThickness": 35,
-            "insulin": 0,
-            "bmi": 33.6,
-            "diabetesPedigreeFunction": 0.627,
-            "age": 50
-        }
-
-    Response (200):
-        {
-            "prediction": 1,
-            "probability": 82.4,
-            "risk_label": "High Risk",
-            "risk_category": "high",
-            "risk_color": "#dc2626",
-            "shap_values": { "Glucose": 0.42, "BMI": 0.21, ... },
-            "top_factors": ["Glucose", "BMI", "Age"],
-            "recommendation": "...",
-            "model_used": "XGBoost",
-            "record_id": 7
-        }
     """
-    # Parse JSON body
+    # Parse JSON body strictly
     data = request.get_json(silent=True)
-    if not data:
+    if data is None:
         return jsonify({"error": "Request body must be valid JSON."}), 400
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
 
     # Server-side validation
     errors = validate_input(data)
@@ -66,12 +47,16 @@ def make_prediction():
         from app import db
         from models.db_models import PredictionHistory
 
+        skin_val = data.get("skinThickness")
+        insulin_val = data.get("insulin")
+
         record = PredictionHistory(
-            pregnancies        = float(data.get("pregnancies", 0)),
+            user_id            = g.current_user.id,
+            pregnancies        = float(data["pregnancies"]),
             glucose            = float(data["glucose"]),
             blood_pressure     = float(data["bloodPressure"]),
-            skin_thickness     = float(data.get("skinThickness", 0)) if data.get("skinThickness") else None,
-            insulin            = float(data.get("insulin", 0)) if data.get("insulin") else None,
+            skin_thickness     = float(skin_val) if skin_val is not None else None,
+            insulin            = float(insulin_val) if insulin_val is not None else None,
             bmi                = float(data["bmi"]),
             diabetes_pedigree  = float(data["diabetesPedigreeFunction"]),
             age                = float(data["age"]),
@@ -87,12 +72,12 @@ def make_prediction():
         result["record_id"] = record.id
         return jsonify(result), 200
 
-    except RuntimeError as e:
-        # Model files not found
-        return jsonify({"error": str(e)}), 503
+    except RuntimeError:
+        current_app.logger.error("Prediction failed: model artifacts missing or failed to load.")
+        return jsonify({"error": "Prediction service unavailable. Model artifacts are not loaded."}), 503
 
-    except Exception as e:
+    except Exception:
         from app import db
         db.session.rollback()
-        return jsonify({"error": "Prediction failed.", "detail": str(e)}), 500
-
+        current_app.logger.exception("Unhandled exception during prediction")
+        return jsonify({"error": "Prediction failed due to an internal error."}), 500

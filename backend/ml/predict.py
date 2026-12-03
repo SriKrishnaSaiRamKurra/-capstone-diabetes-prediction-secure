@@ -9,6 +9,7 @@ Flask routes call predict() and get back a fully structured response.
 import os
 import sys
 import json
+import math
 import joblib
 import numpy as np
 import pandas as pd
@@ -18,8 +19,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.preprocess import FEATURES
 
 # ── Configuration ──────────────────────────────────────────────────────────────
-MODEL_DIR      = os.getenv("MODEL_DIR", os.path.join(os.path.dirname(__file__), "..", "saved_models"))
-PRIMARY_MODEL  = "XGBoost"   # Best ROC-AUC — used for the main prediction card
+MODEL_DIR = os.getenv(
+    "MODEL_DIR",
+    os.path.join(os.path.dirname(__file__), "..", "saved_models")
+)
+PRIMARY_MODEL = "XGBoost"   # Best ROC-AUC — used for the main prediction card
 
 # Input validation ranges (clinically reasonable bounds)
 VALIDATION_RULES = {
@@ -43,21 +47,35 @@ def _load_artifacts() -> tuple:
     Uses a module-level cache so the files are only read once per server start.
     """
     global _cache
+
     if not _cache:
         try:
-            _cache["model"]        = joblib.load(os.path.join(MODEL_DIR, f"{PRIMARY_MODEL}_model.pkl"))
-            _cache["explainer"]    = joblib.load(os.path.join(MODEL_DIR, f"{PRIMARY_MODEL}_explainer.pkl"))
-            _cache["preprocessor"] = joblib.load(os.path.join(MODEL_DIR, "preprocessor.pkl"))
+            _cache["model"] = joblib.load(
+                os.path.join(MODEL_DIR, f"{PRIMARY_MODEL}_model.pkl")
+            )
+            _cache["explainer"] = joblib.load(
+                os.path.join(MODEL_DIR, f"{PRIMARY_MODEL}_explainer.pkl")
+            )
+            _cache["preprocessor"] = joblib.load(
+                os.path.join(MODEL_DIR, "preprocessor.pkl")
+            )
+
         except FileNotFoundError as e:
             raise RuntimeError(
                 f"Model files not found. Please run: python ml/train.py\nDetails: {e}"
             )
-    return _cache["model"], _cache["explainer"], _cache["preprocessor"]
+
+    return (
+        _cache["model"],
+        _cache["explainer"],
+        _cache["preprocessor"]
+    )
 
 
 def validate_input(data: dict) -> list[str]:
     """
-    Validate that input fields are present, numeric, and within clinical bounds.
+    Validate that input fields are a dict of valid, finite numeric values
+    within clinical bounds, with no unexpected fields or null values.
 
     Args:
         data: Raw JSON dict from the API request.
@@ -65,23 +83,45 @@ def validate_input(data: dict) -> list[str]:
     Returns:
         List of error strings. Empty list = valid input.
     """
-    errors = []
-    for field, rules in VALIDATION_RULES.items():
-        value = data.get(field)
+    if not isinstance(data, dict):
+        return ["Input payload must be a JSON object."]
 
-        if rules["required"] and value is None:
-            errors.append(f"'{field}' is required.")
+    errors = []
+
+    # Reject unknown fields to prevent parameter pollution
+    unknown_fields = sorted(set(data.keys()) - set(VALIDATION_RULES.keys()))
+    for field in unknown_fields:
+        errors.append(f"'{field}' is not a valid input field.")
+
+    for field, rules in VALIDATION_RULES.items():
+        if field not in data:
+            if rules["required"]:
+                errors.append(f"'{field}' is required.")
             continue
 
-        if value is not None:
-            try:
-                val = float(value)
-                if val < rules["min"] or val > rules["max"]:
-                    errors.append(
-                        f"'{field}' must be between {rules['min']} and {rules['max']}."
-                    )
-            except (TypeError, ValueError):
-                errors.append(f"'{field}' must be a numeric value.")
+        value = data[field]
+
+        # Reject explicit null values even for optional fields
+        if value is None:
+            errors.append(f"'{field}' cannot be null.")
+            continue
+
+        # Reject booleans (in Python isinstance(True, int) is True) and non-numbers
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"'{field}' must be a numeric value.")
+            continue
+
+        val = float(value)
+
+        # Reject NaN, +Infinity, and -Infinity
+        if not math.isfinite(val):
+            errors.append(f"'{field}' must be a finite numeric value.")
+            continue
+
+        if val < rules["min"] or val > rules["max"]:
+            errors.append(
+                f"'{field}' must be between {rules['min']} and {rules['max']}."
+            )
 
     return errors
 
@@ -96,11 +136,25 @@ def _get_risk_info(probability: float) -> dict:
         > 65%  → High Risk
     """
     if probability < 0.35:
-        return {"label": "Low Risk",      "category": "low",      "color": "#16a34a"}
+        return {
+            "label": "Low Risk",
+            "category": "low",
+            "color": "#16a34a"
+        }
+
     elif probability < 0.65:
-        return {"label": "Moderate Risk", "category": "moderate", "color": "#d97706"}
+        return {
+            "label": "Moderate Risk",
+            "category": "moderate",
+            "color": "#d97706"
+        }
+
     else:
-        return {"label": "High Risk",     "category": "high",     "color": "#dc2626"}
+        return {
+            "label": "High Risk",
+            "category": "high",
+            "color": "#dc2626"
+        }
 
 
 def _generate_recommendation(shap_dict: dict, category: str) -> str:
@@ -109,13 +163,21 @@ def _generate_recommendation(shap_dict: dict, category: str) -> str:
 
     Args:
         shap_dict: Feature → SHAP value mapping.
-        category:  'low', 'moderate', or 'high'.
+        category: 'low', 'moderate', or 'high'.
 
     Returns:
         Recommendation string for display in the UI.
     """
-    top_risk = [k for k, v in sorted(shap_dict.items(), key=lambda x: x[1], reverse=True) if v > 0][:3]
-    factors  = ", ".join(top_risk) if top_risk else "your overall health profile"
+    top_risk = [
+        k for k, v in sorted(
+            shap_dict.items(),
+            key=lambda x: x[1],
+            reverse=True
+        )
+        if v > 0
+    ][:3]
+
+    factors = ", ".join(top_risk) if top_risk else "your overall health profile"
 
     messages = {
         "high": (
@@ -131,6 +193,7 @@ def _generate_recommendation(shap_dict: dict, category: str) -> str:
             "regular exercise, and routine health check-ups are your best prevention strategy."
         ),
     }
+
     return messages.get(category, "Please consult a healthcare professional.")
 
 
@@ -144,6 +207,7 @@ def _extract_shap_values(explainer, input_scaled: np.ndarray) -> np.ndarray:
     if isinstance(shap_vals, list):
         # Binary classification returns [class_0_vals, class_1_vals]
         return shap_vals[1][0]
+
     else:
         return shap_vals[0]
 
@@ -167,13 +231,16 @@ def predict(raw_input: dict) -> dict:
     """
     model, explainer, preprocessor = _load_artifacts()
 
+    skin_thickness = raw_input.get("skinThickness")
+    insulin = raw_input.get("insulin")
+
     # Map camelCase API keys → DataFrame column names (must match FEATURES order)
     input_df = pd.DataFrame([{
-        "Pregnancies":              float(raw_input.get("pregnancies", 0)),
+        "Pregnancies":              float(raw_input["pregnancies"]),
         "Glucose":                  float(raw_input["glucose"]),
         "BloodPressure":            float(raw_input["bloodPressure"]),
-        "SkinThickness":            float(raw_input.get("skinThickness", 0)),
-        "Insulin":                  float(raw_input.get("insulin", 0)),
+        "SkinThickness":            float(skin_thickness) if skin_thickness is not None else 0.0,
+        "Insulin":                  float(insulin) if insulin is not None else 0.0,
         "BMI":                      float(raw_input["bmi"]),
         "DiabetesPedigreeFunction": float(raw_input["diabetesPedigreeFunction"]),
         "Age":                      float(raw_input["age"]),
@@ -183,33 +250,43 @@ def predict(raw_input: dict) -> dict:
     input_scaled = preprocessor.transform(input_df)
 
     # Predict
-    probability_raw  = float(model.predict_proba(input_scaled)[0][1])
-    prediction       = int(probability_raw >= 0.5)
-    risk_info        = _get_risk_info(probability_raw)
-    probability_pct  = round(probability_raw * 100, 2)
+    probability_raw = float(model.predict_proba(input_scaled)[0][1])
+    prediction = int(probability_raw >= 0.5)
+    risk_info = _get_risk_info(probability_raw)
+    probability_pct = round(probability_raw * 100, 2)
 
     # SHAP explanation
     shap_array = _extract_shap_values(explainer, input_scaled)
-    shap_dict  = {
+
+    shap_dict = {
         feat: round(float(val), 4)
         for feat, val in zip(FEATURES, shap_array)
     }
 
     # Sort features by absolute SHAP value (most influential first)
-    shap_sorted = dict(sorted(shap_dict.items(), key=lambda x: abs(x[1]), reverse=True))
+    shap_sorted = dict(
+        sorted(
+            shap_dict.items(),
+            key=lambda x: abs(x[1]),
+            reverse=True
+        )
+    )
+
     top_factors = [k for k, v in shap_dict.items() if v > 0][:3]
 
-    recommendation = _generate_recommendation(shap_dict, risk_info["category"])
+    recommendation = _generate_recommendation(
+        shap_dict,
+        risk_info["category"]
+    )
 
     return {
-        "prediction":    prediction,
-        "probability":   probability_pct,
-        "risk_label":    risk_info["label"],
+        "prediction": prediction,
+        "probability": probability_pct,
+        "risk_label": risk_info["label"],
         "risk_category": risk_info["category"],
-        "risk_color":    risk_info["color"],
-        "shap_values":   shap_sorted,
-        "top_factors":   top_factors,
+        "risk_color": risk_info["color"],
+        "shap_values": shap_sorted,
+        "top_factors": top_factors,
         "recommendation": recommendation,
-        "model_used":    PRIMARY_MODEL,
+        "model_used": PRIMARY_MODEL,
     }
-

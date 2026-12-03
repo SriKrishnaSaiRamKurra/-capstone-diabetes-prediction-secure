@@ -9,6 +9,7 @@ services:
       - "5000:5000"
     environment:
       - FLASK_ENV=production
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY in .env before running in production}
       - DATABASE_URL=sqlite:///predictions.db
       - CORS_ORIGIN=http://localhost:3000
       - MODEL_DIR=/app/saved_models/
